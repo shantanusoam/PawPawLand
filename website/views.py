@@ -1,13 +1,17 @@
 import logging
 import mimetypes
 import threading
+import time
 from email.mime.image import MIMEImage
+from io import BytesIO
+from smtplib import SMTPException
 
 from django.conf import settings
 from django.contrib import messages
 from django.core.mail import EmailMultiAlternatives, send_mail
 from django.shortcuts import get_object_or_404, redirect, render
 from django.template.loader import render_to_string
+from PIL import Image, UnidentifiedImageError
 
 from .forms import ContactForm, RegistrationForm
 from .models import (
@@ -42,6 +46,40 @@ def _notify(subject, lines):
         logger.exception("Failed to send notification email: %s", subject)
 
 
+# Phone photos routinely land as multi-megabyte originals. Two of those (dog
+# photo + vaccination certificate) pushed the raw email well past the point
+# where smtp.gmail.com would disconnect mid-transfer — production logs showed
+# registration notifications with >~3MB of combined attachments failing with
+# SMTPServerDisconnected almost every time, silently losing the notification
+# while the registration itself saved fine. Re-encoding to a web-sized JPEG
+# keeps the email small enough to send reliably.
+_EMAIL_IMAGE_MAX_DIMENSION = 1600
+_EMAIL_IMAGE_QUALITY = 82
+
+# A send that does get disconnected mid-transfer is still worth retrying once
+# or twice before giving up — plain transient network/SMTP hiccups shouldn't
+# cost the team a notification.
+_EMAIL_SEND_ATTEMPTS = 3
+_EMAIL_RETRY_DELAY_SECONDS = 2
+
+
+def _compress_image_for_email(data):
+    """Downscale/re-encode an image attachment to a web-sized JPEG. Falls back
+    to the original bytes (subtype None) if the data isn't a Pillow-readable
+    image or re-encoding fails for any reason — never raises."""
+    try:
+        image = Image.open(BytesIO(data))
+        image.load()
+        if image.mode not in ("RGB", "L"):
+            image = image.convert("RGB")
+        image.thumbnail((_EMAIL_IMAGE_MAX_DIMENSION, _EMAIL_IMAGE_MAX_DIMENSION), Image.LANCZOS)
+        buffer = BytesIO()
+        image.save(buffer, format="JPEG", quality=_EMAIL_IMAGE_QUALITY, optimize=True)
+        return buffer.getvalue(), "jpeg"
+    except (UnidentifiedImageError, OSError):
+        return data, None
+
+
 def _notify_registration(reg, lines):
     """Send HTML-formatted registration notification email with uploaded images
     inlined/attached so the Paw Paw Land team sees the clean table + dog photo."""
@@ -60,12 +98,14 @@ def _notify_registration(reg, lines):
             reg.dog_photo.open("rb")
             photo_data = reg.dog_photo.read()
             reg.dog_photo.close()
+            photo_data, photo_subtype = _compress_image_for_email(photo_data)
             dog_photo_cid = "dog_photo_preview"
-            content_type, _ = mimetypes.guess_type(reg.dog_photo.name)
-            if content_type and content_type.startswith("image/"):
-                photo_subtype = content_type.split("/", 1)[1]
-            else:
-                photo_subtype = "jpeg"
+            if photo_subtype is None:
+                content_type, _ = mimetypes.guess_type(reg.dog_photo.name)
+                if content_type and content_type.startswith("image/"):
+                    photo_subtype = content_type.split("/", 1)[1]
+                else:
+                    photo_subtype = "jpeg"
         except Exception:
             logger.exception("Failed to read dog photo for email: %s", reg.dog_photo.name)
             dog_photo_cid = None
@@ -109,6 +149,11 @@ def _notify_registration(reg, lines):
                 reg.vaccination_certificate.close()
                 filename = reg.vaccination_certificate.name.split("/")[-1]
                 content_type, _ = mimetypes.guess_type(filename)
+                if content_type and content_type.startswith("image/"):
+                    cert_data, cert_subtype = _compress_image_for_email(cert_data)
+                    if cert_subtype:
+                        filename = f"{filename.rsplit('.', 1)[0]}.jpg"
+                        content_type = "image/jpeg"
                 msg.attach(
                     filename,
                     cert_data,
@@ -120,7 +165,24 @@ def _notify_registration(reg, lines):
                     reg.vaccination_certificate.name,
                 )
 
-        msg.send(fail_silently=False)
+        for attempt in range(1, _EMAIL_SEND_ATTEMPTS + 1):
+            try:
+                msg.send(fail_silently=False)
+                break
+            except SMTPException:
+                if attempt == _EMAIL_SEND_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "Registration notification send attempt %d/%d failed, retrying: %s",
+                    attempt,
+                    _EMAIL_SEND_ATTEMPTS,
+                    subject,
+                )
+                # A failed send can leave msg.connection pointing at the same
+                # dead smtplib.SMTP object; clearing it forces send() to open
+                # a fresh connection instead of retrying over the broken one.
+                msg.connection = None
+                time.sleep(_EMAIL_RETRY_DELAY_SECONDS)
     except Exception:
         logger.exception("Failed to send registration notification email: %s", subject)
 
